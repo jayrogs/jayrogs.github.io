@@ -1,3 +1,3 @@
-code=7
-apk=TimeTracker-7.apk
-sha256=2cc8ab41f08c743e9d3cc2b363b59de2ac35135dddf49be826e1a8705d353af7
+code=8
+apk=TimeTracker-8.apk
+sha256=7cf015ce00813964903069ad7db3848cc127ef55c55db7434a1e5bcebefb4424
