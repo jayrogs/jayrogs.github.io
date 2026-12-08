@@ -1,3 +1,3 @@
-code=27
-apk=TimeTracker-27.apk
-sha256=095e619d617f0a4753a5b5b50a42e674d7f2d772bc51db3eb17e25cfb1609d59
+code=28
+apk=TimeTracker-28.apk
+sha256=fc4bc4af8083ecebfe54b13935e00f9b14c9c30eddb29bf2f71daeb853fc49a8
