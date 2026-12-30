@@ -116,6 +116,8 @@ if (TRACKED) {
   document.getElementById('ledsub').textContent = "The rules' trades the account was not in (and every crypto trade: no crypto bot). Tap a row for its chart.";
 }
 const SETUPS = true;
+const FRIEND = document.querySelector('body > a[href="/"]')?.textContent?.includes('How it works');
+const pricesOnly = SETUPS || FRIEND;
 if (SETUPS) {
   document.title = 'Setups';
   document.getElementById('h1').textContent = 'Setups waiting for the dip';
@@ -223,7 +225,7 @@ const esc = x => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g,
 const $ = s => document.querySelector(s);
 const money = v => '$' + Math.round(v).toLocaleString();
 const pr = v => v >= 100 ? v.toFixed(2) : v >= 1 ? v.toFixed(3) : v.toPrecision(4);
-const mk = k => ({stock: 'stock', etf: 'fund', crypto: 'crypto', futures: 'future'}[k] || k);
+const mk = k => ({stock: 'stock', etf: 'fund', crypto: 'crypto (not currently traded)', futures: 'future'}[k] || k);
 const sgn = v => (v >= 0 ? '+' : '') + v.toFixed(2) + '%';
 const WARN = {};
 function warn(k, html) {
@@ -262,7 +264,7 @@ function lw(x, lv) {
 }
 function sizes(kind) {
   const A = DATA.account || {};
-  return kind === 'crypto' ? [1, 1, null] : [A.first_size || 1, A.later_size || 1, A.name_cap == null ? null : A.name_cap];
+  return kind === 'crypto' ? [1, 1, null] : [A.first_size ?? 1, A.later_size ?? 1, A.name_cap ?? null];
 }
 function tv(x) {
   const s = x.kind === 'crypto' ? 'COINBASE:' + x.sym + 'USD' : String(x.sym).replace('-', '.');
@@ -332,6 +334,56 @@ function capDay(x, want) {
 }
 const sharePct = () => +(100 * ((DATA.account && DATA.account.max_share_of_day) || 0.01)).toFixed(2);   // the 1% rule's own number
 const sizeWord = m => m === 0.5 ? 'half size' : `${m}x size`;
+function stockPlan(a, base) {
+  const [first, later, cap] = sizes(a.kind);
+  const buys = [], levels = [[30, a.buy_at], ...a.later, [98, null]];
+  let room = cap == null ? Infinity : cap * acct(), held = 0, reserved = 0, unknown = false;
+  const resting = new Map();
+  if (a.sym && cap != null) {
+    unknown = !Array.isArray(BOT?.positions) || !Array.isArray(BOT?.orders);
+    for (const p of BOT?.positions || []) if (p.symbol === a.sym) {
+      const cost = Math.abs(+p.qty) * +p.avg_entry_price;
+      if (Number.isFinite(cost) && cost > 0) held += cost;
+      else unknown = true;
+    }
+    const orders = (BOT?.orders || []).filter(o => o.symbol === a.sym && o.side === 'buy');
+    const phase = BOT?.state?.[a.sym]?.phase;
+    const entry = orders.length === 1 && (phase === 'waiting' || (!phase && !held));
+    for (const o of orders) {
+      const price = +o.limit_price, amount = price * (+o.qty - +(o.filled_qty || 0));
+      if (!(price > 0 && Number.isFinite(amount) && amount > 0)) { unknown = true; continue; }
+      reserved += amount;
+      const bid = entry ? levels[0] : levels.find(([, px]) => px > 0 && Math.abs(px - price) < 0.005);
+      if (bid) resting.set(+bid[0], (resting.get(+bid[0]) || 0) + amount);
+    }
+    room -= held + reserved;
+  }
+  const fraction = BOT?.state?.[a.sym]?.csr || DATA.account?.climax_size?.rest || 1;
+  let tooSmall = false;
+  for (const [level, px] of levels) {
+    const lv = +level, want = capDay(a, base * (lv === 30 ? first : later * lw(a, lv)));
+    if (!(want > 0)) continue;
+    const own = resting.get(lv) || 0, available = room + own;
+    if (!(available > 0)) continue;
+    const waiting = want * fraction;
+    if (available < waiting / 4) { tooSmall = true; continue; }
+    let amount = Math.min(want, available);
+    if (amount > waiting && amount - waiting < (want - waiting) / 4) {
+      amount = waiting;
+      tooSmall = true;
+    }
+    room -= Math.max(0, amount - own);
+    buys.push({lv, px, amount, cut: want - amount > 1e-8, label: lv === 98 ? 'the retest' : `RSI ${lv}`});
+  }
+  const last = buys[buys.length - 1];
+  const limit = `One stock is limited to ${+(100 * cap).toFixed(3)}% of the account.`;
+  let note = '';
+  if (cap != null && room <= 1e-8) note = (last ? `Full after ${last.label}. ` : 'Already full. ') + limit;
+  else if (tooSmall) note = (last ? `Buying stops after ${last.label}. ` : '') + `Too little room for another buy. ${limit}`;
+  if (unknown) note += ' Estimate only. Could not check all holdings and waiting buys.';
+  else if (held || reserved) note += ' Estimate includes shares at cost and buys already waiting.';
+  return {buys, note, mark: b => b.cut ? (b === last ? ' (last buy, cut to fit)' : ' (cut to fit)') : ''};
+}
 function render() {
   if (!DATA) return;
   { const ae = document.activeElement;
@@ -345,10 +397,13 @@ function render() {
        The whole market is dumping, so no NEW stock trade is started until the count is back under ${PU.limit}. Trades already held carry on.</div>`
     : (PU.count != null ? `<div class="sub">stock setups in the last 3 days: ${PU.count} (at ${PU.limit} no new stock trade is started)</div>` : '');
   const BP = DATA.buy_plan;
-  if (BP && BP.dollars) $('#pile').innerHTML += `<div class="sub amber">stock buy plan "${esc(BP.name)}": RSI 30 = 1 bucket, ` +
-    BP.bids.map(L => `RSI ${L} = ${(BP.dollars[L] ?? BP.dollars[String(L)] ?? 0) / (BP.dollars[30] || BP.dollars['30'] || 1)}`).join(', ') +
-    `, retest = ${(BP.dollars[98] ?? BP.dollars['98'] ?? 1) / (BP.dollars[30] || BP.dollars['30'] || 1)}</div>`;
-  const farStop = a => { const f = DATA.account && DATA.account.far_stop_half; const sp = a.stop_plan && a.stop_plan[0];
+  if (!pricesOnly && BP?.dollars && Array.isArray(BP.bids)) {
+    const plan = stockPlan({kind: 'stock', dollars: BP.dollars, later: BP.bids.map(lv => [lv])}, bucket('stock'));
+    $('#pile').innerHTML += `<div class="sub amber">stock buy plan "${esc(BP.name)}" · full size, starting empty · estimated fills<br>` +
+      plan.buys.map(b => `${b.label} = ${money(b.amount)}${plan.mark(b)}`).join(' &middot; ') +
+      (plan.note ? `<br><b>${plan.note}</b>` : '') + '</div>';
+  }
+  const farStop = a => { const f = DATA.account && DATA.account.far_stop_half; const sp = (a.stop_plan || []).find(x => +x[0] === 30);
     if (!f || !sp || a.kind === 'crypto' || !(a.buy_at > 0)) return null; const d = 100 * (a.buy_at - sp[2]) / a.buy_at;
     return d >= f[0] ? { mult: f[1], away: d, at: f[0] } : null; };
   const fillerMax = BOT && BOT.filler && BOT.filler.max;
@@ -399,46 +454,58 @@ function render() {
     const [F1, L1, NC] = sizes(a.kind);
     const B0 = bucket(a.kind) * (far ? far.mult : 1) * (thin ? rh[1] : 1);
     const B = B0 * F1;
-    let used = 1, inName = capDay(a, B);
-    const more = (a.later || []).map(([lv, px]) => {
-      let m = a.dollars ? (a.dollars[lv] || a.dollars[String(lv)] || 0) / (a.dollars[30] || a.dollars['30'] || 1) : 1;
-      if (a.kind === 'crypto') { m = Math.max(0, Math.min(m, cap - used)); used += m;
-        return m > 0 ? (a.contract ? `the same again at ${pr(px)}` : `${money(capDay(a, B * m))} at ${pr(px)}`) : ''; }
-      let d = capDay(a, B0 * L1 * lw(a, lv));
-      if (NC != null) d = Math.max(0, Math.min(d, NC * acct() - inName));
-      inName += d;
-      return d > 0 ? (a.contract ? `the same again at ${pr(px)} (RSI ${lv})` : `${money(d)} at ${pr(px)} (RSI ${lv})`)
-                   : `none at ${pr(px)} (RSI ${lv}): one stock already at the limit`;
-    }).filter(Boolean);
-    if (a.kind !== 'crypto') {
-      let d = capDay(a, B0 * L1 * lw(a, 98));
-      if (NC != null) d = Math.max(0, Math.min(d, NC * acct() - inName));
-      more.push(d > 0 ? `${money(d)} on the retest of the low` : `none on the retest of the low: one stock already at the limit`);
+    const plan = !pricesOnly && a.kind !== 'crypto' && !a.contract && a.kind !== 'futures'
+      ? stockPlan({...a, dollars: a.dollars || BP?.dollars, later: a.later || []}, B0) : null;
+    const first = plan?.buys.find(b => b.lv === 30);
+    let moreTxt;
+    if (pricesOnly) moreTxt = (a.later || []).map(([lv, px]) => `${pr(px)} (RSI ${lv})`).join(' &middot; ');
+    else if (plan) {
+      moreTxt = plan.buys.filter(b => b.lv !== 30).map(b => money(b.amount) +
+        (b.lv === 98 ? ' on the retest of the low' : ` at ${pr(b.px)} (RSI ${b.lv})`) + plan.mark(b)).join(' &middot; ');
+    } else {
+      let used = 1, inName = capDay(a, B);
+      const more = (a.later || []).map(([lv, px]) => {
+        let m = a.dollars ? (a.dollars[lv] || a.dollars[String(lv)] || 0) / (a.dollars[30] || a.dollars['30'] || 1) : 1;
+        if (a.kind === 'crypto') { m = Math.max(0, Math.min(m, cap - used)); used += m;
+          return m > 0 ? (a.contract ? `the same again at ${pr(px)}` : `${money(capDay(a, B * m))} at ${pr(px)}`) : ''; }
+        let d = capDay(a, B0 * L1 * lw(a, lv));
+        if (NC != null) d = Math.max(0, Math.min(d, NC * acct() - inName));
+        inName += d;
+        return d > 0 ? (a.contract ? `the same again at ${pr(px)} (RSI ${lv})` : `${money(d)} at ${pr(px)} (RSI ${lv})`)
+                     : `none at ${pr(px)} (RSI ${lv}): one stock already at the limit`;
+      }).filter(Boolean);
+      if (a.kind !== 'crypto') {
+        let d = capDay(a, B0 * L1 * lw(a, 98));
+        if (NC != null) d = Math.max(0, Math.min(d, NC * acct() - inName));
+        more.push(d > 0 ? `${money(d)} on the retest of the low` : `none on the retest of the low: one stock already at the limit`);
+      }
+      moreTxt = more.join(' &middot; ');
     }
-    let moreTxt = SETUPS ? (a.later || []).map(([lv, px]) => `${pr(px)} (RSI ${lv})`).join(' &middot; ') : more.join(' &middot; ');
-    const CS = (DATA.account || {}).climax_size;
-    if (!SETUPS && CS && CS.rest && a.kind !== 'crypto' && !a.contract) moreTxt += ` &middot; <i>every buy waits at ${Math.round(CS.rest * 100)}% of its size, the rest is bought the moment it fills</i>`;
+    const stops = (a.stop_plan || []).filter(x => !plan || plan.buys.some(b => b.lv === +x[0]));
+    const rest = BOT?.state?.[a.sym]?.csr || DATA.account?.climax_size?.rest;
     return `<div class="card">
       <div class="head">
         <div><span class="name">${a.sym}</span><span class="kind">${mk(a.kind)}${a.where ? ' &middot; on ' + a.where : ''}</span>${FIL(a)}${aged(a)}${WILDTAG(a)}${tv(a)}</div>
-        <div class="big"><span class="lab">buy at (RSI 30)</span><span class="val green">${pr(a.buy_at)}</span></div>
-        ${SETUPS ? '<!--' : ''}<div class="big"><span class="lab">how much, first buy</span><span class="val">${a.contract ? howMany(a, B, a.buy_at) : money(capDay(a, B))}</span></div>${SETUPS ? '-->' : ''}
+        <div class="big"><span class="lab">${plan && !first ? 'dip price' : 'buy at'} (RSI 30)</span><span class="val green">${pr(a.buy_at)}</span></div>
+        ${pricesOnly || (plan && !first) ? '' : `<div class="big"><span class="lab">how much, first buy</span><span class="val">${first ? money(first.amount) + plan.mark(first) : a.contract ? howMany(a, B, a.buy_at) : money(capDay(a, B))}</span></div>`}
         <div class="big"><span class="lab">price has to drop</span><span class="val ${a.away > -3 ? 'amber' : ''}">${a.away == null ? '?' : Math.abs(a.away).toFixed(1) + '%'}</span></div>
       </div>
       ${BADGES(a.sym, RD(a), null, a.adv)}
-      ${SETUPS ? '<!--' : ''}${a.filler ? `<div class="more amber">filler: trades ${money(a.adv)} a day ($20M-$30M) -- only a seat no $30M+ setup can use,${fillerMax ? ` at most ${fillerMax} open,` : ''} sold for a $30M+ setup that needs the seat</div>` : ''}
-      ${far ? `<div class="more amber">${sizeWord(far.mult)}: its first safety stop is ${far.away.toFixed(0)}% under the buy (${far.at}%+ = ${sizeWord(far.mult)}, every buy of it)</div>` : ''}
-      ${thin ? `<div class="more amber">${sizeWord(rh[1])}: not one of the 1,000 busiest US stocks today (every buy of it)</div>` : ''}
-      ${contracts(a, B, a.buy_at)}
-      ${a.adv && capDay(a, B) < B ? `<div class="more amber">capped by the ${sharePct()}% rule: ${a.sym} trades about ${money(a.adv)} a day,
-        so one order is at most ${money(capDay(a, B))} (the rest stays in cash)</div>` : ''}${SETUPS ? '-->' : ''}
-      ${moreTxt ? `<div class="more">${SETUPS ? 'lower buys' : 'if it keeps falling'}: ${moreTxt}</div>` : ''}
-      ${!SETUPS && (a.stop_plan || []).length ? `<div class="more">stop: <span class="red">${a.stop_plan.map((x, i) => (i ? `if it reaches RSI ${x[0]}: ` : 'after the first buy ') + pr(x[2])).join(' &middot; ')}</span></div>` : ''}
+      ${!pricesOnly && a.filler ? `<div class="more amber">filler: trades ${money(a.adv)} a day ($20M-$30M) -- only a seat no $30M+ setup can use,${fillerMax ? ` at most ${fillerMax} open,` : ''} sold for a $30M+ setup that needs the seat</div>` : ''}
+      ${!pricesOnly && far ? `<div class="more amber">${sizeWord(far.mult)}: its first safety stop is ${far.away.toFixed(0)}% under the buy (${far.at}%+ = ${sizeWord(far.mult)}, every buy of it)</div>` : ''}
+      ${!pricesOnly && thin ? `<div class="more amber">${sizeWord(rh[1])}: not one of the 1,000 busiest US stocks today (every buy of it)</div>` : ''}
+      ${pricesOnly ? '' : contracts(a, B, a.buy_at)}
+      ${!pricesOnly && a.adv && capDay(a, B) < B ? `<div class="more amber">capped by the ${sharePct()}% rule: ${a.sym} trades about ${money(a.adv)} a day,
+        so one order is at most ${money(capDay(a, B))} (the rest stays in cash)</div>` : ''}
+      ${moreTxt ? `<div class="more">${pricesOnly ? 'lower buys' : 'if it keeps falling'}: ${moreTxt}</div>` : ''}
+      ${plan?.note ? `<div class="more amber"><b>${plan.note}</b></div>` : ''}
+      ${plan?.buys.length && rest ? `<div class="more"><i>Estimated filled amounts. Each buy waits at ${Math.round(rest * 100)}% of its size before the top-up.</i></div>` : ''}
+      ${!pricesOnly && stops.length ? `<div class="more">stop: <span class="red">${stops.map(x => (+x[0] === 30 ? 'after the first buy ' : `if it reaches RSI ${x[0]}: `) + pr(x[2])).join(' &middot; ')}</span></div>` : ''}
       ${KNOW(a, far, thin)}
       ${a.chart ? `<img src="${a.chart}?v=${encodeURIComponent(DATA.updated)}" loading="lazy" alt="${a.sym}" onerror="this.outerHTML='<div class=small>chart missing</div>'">` : ''}
-      ${SETUPS ? '' : marks('armed|' + a.kind + '|' + a.sym + '|' + DATA.updated.slice(0, 10))}
+      ${pricesOnly ? '' : marks('armed|' + a.kind + '|' + a.sym + '|' + DATA.updated.slice(0, 10))}
     </div>`;
-  }).join('') : `<div class="none">${DATA.armed.length ? `None ${SETUPS && WMODE !== 'all' ? 'matching ' : ''}within ${NEAR}% of its buy (${DATA.armed.length} waiting in all: pick a wider distance${SETUPS ? ' or all names' : ''} above).` : "Nothing is set up right now."}</div>`;
+  }).join('') : `<div class="none">${DATA.armed.length ? `None ${pricesOnly && WMODE !== 'all' ? 'matching ' : ''}within ${NEAR}% of its buy (${DATA.armed.length} waiting in all: pick a wider distance${pricesOnly ? ' or all names' : ''} above).` : "Nothing is set up right now."}</div>`;
   const ACCT = r => { if (r.bot !== 'in' || r.status !== 'open' || r.acct_sold || !r.acct_paid || r.pct_now == null) return '';
     const now = r.entry * (1 + r.pct_now / 100), p = (now / r.acct_paid - 1) * 100;
     return `<br><span class="small ${p >= 0 ? 'green' : 'red'}">account ${p >= 0 ? '+' : ''}${p.toFixed(2)}% (${r.acct_qty} sh at ${pr(r.acct_paid)})</span>`; };
@@ -454,19 +521,23 @@ function render() {
       money(r.acct_qty * r.acct_paid) + ' paid, the limit is ' + Math.round(cap_ * 100) + '% of the account (' + money(cap_ * eq_) + '), so the later buys on this card are skipped</div>';
     return r.bot === 'in' ? '<div class="more green"><b>the account is in this trade</b></div>'
       : '<div class="more amber"><b>the account is NOT in this trade</b>' + (r.bot_why ? ': ' + esc(r.bot_why) : '') + '</div>'; };
+  const halfLine = t => { const o_ = t.kind !== 'stock' ? [] : ((BOT && BOT.orders) || []).filter(o => o.symbol === t.sym && o.side === 'sell')
+      .map(o => ({px: +((o.type === 'limit' ? o : (o.legs || []).find(l => l.type === 'limit') || {}).limit_price), qty: +o.qty})).filter(o => o.px > 0).sort((a, b) => a.px - b.px);
+    return o_.length !== 2 ? '' : o_[0].px === o_[1].px ? `<div class="more"><b>both halves</b>, ${o_[0].qty + o_[1].qty} shares, sell at <b class="amber">${pr(o_[0].px)}</b> (hourly 26 EMA, now the lower line)</div>` : `<div class="more"><b>half off first:</b> ${o_[0].qty} shares sell at <b class="amber">${pr(o_[0].px)}</b> (hourly 12 EMA, never under the average paid), then the stop on the rest moves up to the average paid. The rest, ${o_[1].qty} shares, sells at <b class="amber">${pr(o_[1].px)}</b> (hourly 26 EMA). These are the orders resting now; they follow the two lines</div>`; };
   const OPEN = DATA.open.filter(t => { const r_ = LED[t.kind + '|' + t.sym + '|' + (t.bought || '').slice(0, 13)] || {kind: t.kind};
     const sold_ = ACCT(r_) && !!r_.acct_sold; return TRACKED ? (!ACCT(r_) || sold_) : (ACCT(r_) && !sold_); });
-  $('#open').innerHTML = OPEN.length ? OPEN.map(t => { const B = bucket(t.kind); return `<div class="card">
+  if (!SETUPS) $('#open').innerHTML = OPEN.length ? OPEN.map(t => { const B = bucket(t.kind); return `<div class="card">
       <div class="head">
         <div><span class="name">${t.sym}</span><span class="kind">${mk(t.kind)}${t.where ? ' &middot; on ' + t.where : ''} &middot; bought ${t.bought.slice(5, 16)}</span>${FIL(t)}${aged(t)}${tv(t)}</div>
         <div class="big"><span class="lab">since buy, after costs</span><span class="val ${realNow(t) >= 0 ? 'green' : 'red'}">${realNow(t) >= 0 ? '+' : ''}${realNow(t).toFixed(2)}%</span></div>
         <div class="big"><span class="lab">${t.kind === 'crypto' ? 'sell all on a close over' : 'the rest sells at (26 EMA)'}</span><span class="val amber">${t.half_sold ? 'done' : pr(t.half_at)}</span></div>
         <div class="big"><span class="lab">stop</span><span class="val red">${pr(t.stop)}</span></div>
       </div>
-      ${notHeld(t) ? NOTHELD : inIt(t)}
-      ${contracts(t, B, t.entry)}
-      ${t.retest_px ? `<div class="more green">retest buy: up to ${money(bucket(t.kind) * sizes(t.kind)[1] * lw(t, 98))} waits at <b>${pr(t.retest_px)}</b> (just above the dip's low) until everything sells</div>` : ''}
-      ${t.retest_wait ? `<div class="more">retest buy: once an hourly close has RSI back above 30, up to ${money(bucket(t.kind) * sizes(t.kind)[1] * lw(t, 98))} will wait just above the dip's low</div>` : ''}
+      ${FRIEND ? '' : notHeld(t) ? NOTHELD : inIt(t)}
+      ${halfLine(t)}
+      ${FRIEND ? '' : contracts(t, B, t.entry)}
+      ${!FRIEND && t.retest_px ? `<div class="more green">retest buy: up to ${money(bucket(t.kind) * sizes(t.kind)[1] * lw(t, 98))} waits at <b>${pr(t.retest_px)}</b> (just above the dip's low) until everything sells</div>` : ''}
+      ${!FRIEND && t.retest_wait ? `<div class="more">retest buy: once an hourly close has RSI back above 30, up to ${money(bucket(t.kind) * sizes(t.kind)[1] * lw(t, 98))} will wait just above the dip's low</div>` : ''}
       ${(t.stop_moves || []).map(([L, px, st]) => `<div class="more">if price reaches ${pr(px)} (RSI ${L}) move the stop sell order
         down to <span class="red">${pr(st)}</span>${t.kind === 'crypto' && L === 20 ? ' &middot; nothing is bought there' : ''}</div>`).join('')}
       ${t.chart ? `<img src="${t.chart}?v=${encodeURIComponent(DATA.updated)}" loading="lazy" alt="${t.sym}" onerror="this.outerHTML='<div class=small>chart missing</div>'">` : ''}
@@ -498,6 +569,7 @@ function render() {
       ${LIVEKNOW(t)}
       ${t.chart ? `<img src="${t.chart}?v=${encodeURIComponent(DATA.updated)}" loading="lazy" alt="${t.sym}" onerror="this.outerHTML='<div class=small>chart missing</div>'">` : ''}
     </div>`).join('') : '<div class="none">No setup is in its dip right now.</div>'; }
+  if (SETUPS) return;
   const TEST_TRADES = new Set((DATA.shadow || []).map(r => r.led_key).filter(Boolean));
   const L = (DATA.ledger || []).filter(r => !r.unfilled && !TEST_TRADES.has(r.kind + '|' + r.sym + '|' + r.bought) && SHOW(r));
   const closed = L.filter(r => r.status === 'closed');
@@ -505,19 +577,19 @@ function render() {
     average ${(closed.reduce((a, r) => a + realDone(r), 0) / closed.length).toFixed(2)}% a trade &middot; every result is AFTER costs: fees plus
     the price your order size would move at the account sizes above</div>` : '';
   $('#ledger').innerHTML = L.length ? sum + `<div class="scroll"><table class="log"><tr><th>name</th><th>bought</th><th>paid</th>
-      <th>sold</th><th>result, after costs</th><th>account</th></tr>` + L.map((r, i) => `<tr class="row" data-i="${i}">
+      <th>sold</th><th>result, after costs</th>${FRIEND ? '' : '<th>account</th>'}</tr>` + L.map((r, i) => `<tr class="row" data-i="${i}">
       <td>${r.sym} <span class="kind">${mk(r.kind)}</span>${FIL(r)}</td><td>${r.bought.slice(5, 16)}</td><td>${pr(r.entry)}</td>
       <td>${r.status === 'open' ? '<span class="amber">open</span>' : r.closed.slice(5, 16)}</td>
       <td class="${(r.status === 'open' ? realNow(r) : realDone(r)) >= 0 ? 'green' : 'red'}">${
-        r.status === 'open' ? 'now ' + (realNow(r) >= 0 ? '+' : '') + realNow(r).toFixed(2) : (realDone(r) >= 0 ? '+' : '') + realDone(r).toFixed(2)}%${ACCT(r)}</td>
-      <td class="small">${r.bot === 'in' && r.acct_sold ? '<span class="amber">live account ' + (r.acct_by_hand ? 'sold it by hand' : 'sold it') + ' ' + r.acct_sold.slice(5, 16) +
+        r.status === 'open' ? 'now ' + (realNow(r) >= 0 ? '+' : '') + realNow(r).toFixed(2) : (realDone(r) >= 0 ? '+' : '') + realDone(r).toFixed(2)}%${FRIEND ? '' : ACCT(r)}</td>
+      <td class="small">${FRIEND ? '' : r.bot === 'in' && r.acct_sold ? '<span class="amber">live account ' + (r.acct_by_hand ? 'sold it by hand' : 'sold it') + ' ' + r.acct_sold.slice(5, 16) +
         (r.acct_px ? ' at ' + pr(r.acct_px) + ' (' + (r.acct_result >= 0 ? '+' : '') + r.acct_result.toFixed(2) + '% before costs)' : '') + '</span>' +
         (r.status === 'open' ? '<br>the rules still hold it' : '') : r.bot === 'in' ? (r.status === 'open' ? '<span class="green">live account in it now</span>' : '<span class="green">live account traded it</span>') : r.bot === 'out' ? '<span class="amber">' + (r.status === 'open' ? 'live account not in it' : 'live account did not trade it') + '</span>' +
         (r.bot_why && !(r.note && r.bot_why.startsWith('reason not recorded')) ? '<br>' + esc(r.bot_why) : '') : r.kind === 'crypto' ? 'no crypto bot' : ''}</td>
-      </tr>${r.note ? `<tr class="noterow"><td colspan="6" class="small">&#9998; ${esc(r.note)}</td></tr>` : ''}<tr class="pic" id="pic${i}" style="display:none"><td colspan="6">${r.trade_chart ?
+      </tr>${!FRIEND && r.note ? `<tr class="noterow"><td colspan="6" class="small">&#9998; ${esc(r.note)}</td></tr>` : ''}<tr class="pic" id="pic${i}" style="display:none"><td colspan="6">${r.trade_chart ?
         `<img data-src="${r.trade_chart}" alt="${r.sym}" onerror="if(this.src)this.outerHTML='chart missing'">` : 'no drawing'}</td></tr>`).join('') + '</table></div>'
     : `<div class="none">No trades yet.</div>`;
-  const NX = DATA.notes_extra || [];
+  const NX = FRIEND ? [] : DATA.notes_extra || [];
   if (NX.length) $('#ledger').innerHTML += `<div class="sub" style="margin:14px 2px 4px"><b>Not in the log above</b></div><div class="scroll"><table class="log">
       <tr><th>trade</th><th>what happened</th></tr>` + NX.map(n => { const k = n.key.split('|');
         return `<tr><td>${k[1]} <span class="kind">${mk(k[0])}</span><br>${k[2].slice(5)}:00${n.bot_only ? '<br><span class="amber">paper bot only</span>' : ''}</td>
@@ -566,17 +638,30 @@ function load(tries = 0) {
         (DATA ? '. The cards below are the last ones that loaded.' : ''));
     });
 }
-const inp = $('#acct'); inp.value = acct();
+const inp = $('#acct'); if (!pricesOnly) inp.value = acct();
 inp.oninput = () => { try { localStorage.setItem(ACCT_KEY, inp.value); } catch (e) {} render(); };
-fetch('/api/paper', {cache: 'no-store'}).then(r => r.ok ? r.json() : Promise.reject(new Error('the server answered ' + r.status))).then(d => {
+function updateAccount(d) {
+  const sizing = b => b && [b.equity, b.lever, b.seats, Object.entries(b.state || {}).map(([s, p]) => [s, p.phase, p.csr]), b.positions?.map(p => [p.symbol, p.qty, p.avg_entry_price]),
+    b.orders?.map(o => [o.symbol, o.side, o.qty, o.filled_qty, o.limit_price])];
+  const changed = JSON.stringify(sizing(BOT)) !== JSON.stringify(sizing(d));
   BOT = d;
-  if (BOT.lever || BOT.seats) $('#lever').textContent = `at the bot's ${BOT.lever || 1}x borrowing, ${BOT.seats} trades at once (${SETUPS ? 'type your own account size' : 'the real account to start; type to change it'})`;
-  if (!typing()) { inp.value = Math.round(acct()); if (DATA) render(); }
-}).catch(e => warn('paper', `NOT LOADED: /api/paper (the live account's size and borrowing): ${esc(e.message || e)} &mdash; the cards are sized on the box's number with no borrowing`));
+  $('#lever').textContent = d ? `at the bot's ${d.lever || 1}x borrowing, ${d.seats || DATA?.account?.buckets || 5} trades at once (type to change the estimate)` : 'account unavailable, estimated sizes only';
+  if (document.activeElement !== inp) inp.value = Math.round(acct());
+  return changed;
+}
+if (TRACKED) fetch('/api/paper', {cache: 'no-store'}).then(r => r.ok ? r.json() : Promise.reject(new Error(r.status)))
+  .then(d => { if (updateAccount(d) && DATA && !typing()) render(); })
+  .catch(e => warn('paper', `NOT LOADED: /api/paper (account sizing): ${esc(e.message)}`));
 if (!TRACKED) $('#cbox').style.display = 'none';
-const cinp = $('#cacct'); cinp.value = cacct();
+const cinp = $('#cacct'); if (!pricesOnly) cinp.value = cacct();
+if (pricesOnly) inp.parentElement?.remove?.();
+if (FRIEND) {
+  $('#inh').nextElementSibling?.remove();
+  $('#inh').remove();
+  $('#master').remove();
+}
 cinp.oninput = () => { try { localStorage.setItem('bb_cacct', cinp.value); } catch (e) {} render(); };
-fetch('/api/tradenote?set=bblive').then(r => r.json()).catch(() => ({})).then(n => { NOTES = n || {}; load(); });
+if (pricesOnly) load(); else fetch('/api/tradenote?set=bblive').then(r => r.json()).catch(() => ({})).then(n => { NOTES = n || {}; load(); });
 setInterval(() => load(), EVERY_CARDS);
 
 const FCH = {'1h': 'hourly', '4h': '4-hour', '1d': 'daily'};
@@ -588,7 +673,7 @@ function loadFut() {
     const beat = F.beat && F.beat.epoch ? Math.round(Date.now() / 1000 - F.beat.epoch) : null;
     $('#futwarn').innerHTML = ((mins != null && mins > 40) || beat == null || beat > 300) ? `<div class="warn">The futures bot is not running:
       scan ${mins == null ? '?' : mins} min old, last look at Interactive Brokers ${beat == null ? '?' : Math.round(beat / 60)} min ago</div>` : '';
-    const ordsOf = sym => ords.filter(o => o.ref.split('|')[1] === sym).map(o =>
+    const ordsOf = sym => FRIEND ? '-' : ords.filter(o => o.ref.split('|')[1] === sym).map(o =>
       `${FROLE[o.ref.split('|')[3]] || o.ref.split('|')[3]} ${o.qty} @ ${pr(o.type === 'STP' ? o.stp : o.lmt)}`).join(' &middot; ') || '-';
     const rows = Object.values(st).filter(x => x.status !== 'held');
     let h = `<div class="scroll"><table class="log"><tr><th>market</th><th>chart</th><th>contract</th><th>held</th><th>orders resting at IB</th></tr>`;
@@ -603,11 +688,13 @@ function loadFut() {
     $('#fut').innerHTML = h;
   }).catch(e => { $('#fut').innerHTML = ''; $('#futwarn').innerHTML = `<div class="warn">NOT LOADED: /api/futbot (the futures bot): ${esc(e.message)}</div>`; });
 }
-if (!TRACKED) { loadFut(); setInterval(loadFut, EVERY_FUT); }
+if (!TRACKED && !SETUPS) { loadFut(); setInterval(loadFut, EVERY_FUT); }
 
 function loadMaster() {
-  const get = u => fetch(u).then(r => r.ok ? r.json() : null).catch(() => null);
+  const get = u => fetch(u, {cache: 'no-store'}).then(r => r.ok ? r.json() : null).catch(() => null);
   Promise.all([get('/api/paper'), get('/api/paper?broker=ib'), get('/api/futbot')]).then(([A, I, F]) => {
+    const changed = A && updateAccount(A);
+    warn('paper', A ? null : 'NOT LOADED: /api/paper. ' + (BOT ? 'Showing the last account and orders that loaded.' : 'The cards show estimates only.'));
     const was_ = HELD ? [...HELD].sort().join() : null;
     HELD = A && I ? new Set([...(A.positions || []), ...(I.positions || [])].map(p => String(p.symbol))) : null;
     const rows = [], miss = [];
@@ -616,15 +703,17 @@ function loadMaster() {
       if (!d) { miss.push(`${who} stocks (${file})`); continue; }
       for (const p of d.positions || []) {
         const os = (d.orders || []).filter(o => o.symbol === p.symbol && o.side === 'sell');
-        let sell = null, stop = null;
+        let sell = null, stop = null; const sells = [];
         for (const o of os) {
+          const lim = o.type === 'limit' ? o : (o.legs || []).find(l => l.type === 'limit');
+          if (lim) sells.push({px: +lim.limit_price, qty: +o.qty});
           if (o.type === 'limit') sell = +o.limit_price;
           if (o.type === 'stop') stop = +o.stop_price;
           for (const l of o.legs || []) { if (l.type === 'stop') stop = +l.stop_price; if (l.type === 'limit') sell = +l.limit_price; }
         }
         const paid = +p.avg_entry_price, now = +p.current_price;
         rows.push({acct: acctName(d, who), name: p.symbol, kind: 'stock', held: +p.qty, paid, now,
-                   pct: paid ? 100 * (now / paid - 1) : null, sell, stop});
+                   pct: paid ? 100 * (now / paid - 1) : null, sell, stop, sells: sells.sort((a, b) => a.px - b.px)});
       }
     }
     if (!F) miss.push('IB futures (/api/futbot)');
@@ -639,10 +728,12 @@ function loadMaster() {
       }
     }
     const f = v => v == null || !isFinite(v) ? '-' : pr(v);
+    const sellsAt = r => (r.sells || []).length === 2 && r.sells[0].px === r.sells[1].px ? `<span style="white-space:nowrap">${f(r.sells[0].px)} <span class="small">both halves</span></span>` : (r.sells || []).length === 2 ? `<span style="white-space:nowrap">${f(r.sells[0].px)} <span class="small">half</span></span><br><span style="white-space:nowrap">${f(r.sells[1].px)} <span class="small">rest</span></span>`
+      : (r.sells || []).length > 2 ? r.sells.map(x => `${f(x.px)} <span class="small">${x.qty} sh</span>`).join('<br>') : f(r.sell);
     let h = `<div class="scroll"><table class="log"><tr><th>account</th><th>name</th><th>held</th><th>paid</th><th>now</th><th>since buy</th><th>sell at</th><th>stop</th></tr>`;
     h += rows.length ? rows.map(r => `<tr><td class="small">${r.acct}</td><td>${r.kind === 'stock' ? esc(r.name) : r.name}</td><td>${r.held}</td>
       <td>${f(r.paid)}</td><td>${f(r.now)}</td><td class="${r.pct == null ? '' : r.pct >= 0 ? 'green' : 'red'}">${r.pct == null ? '-' : (r.pct >= 0 ? '+' : '') + r.pct.toFixed(2) + '%'}</td>
-      <td>${f(r.sell)}</td><td>${f(r.stop)}</td></tr>`).join('')
+      <td>${sellsAt(r)}</td><td>${f(r.stop)}</td></tr>`).join('')
       : `<tr><td colspan="8" class="small">${miss.length ? 'nothing to show from the accounts that loaded' : 'no positions in any account'}</td></tr>`;
     h += '</table></div>';
     const age = d => d && d.holdings_at ? Math.round(Date.now() / 1000 - d.holdings_at) : null;
@@ -652,9 +743,9 @@ function loadMaster() {
     if (miss.length) h = `<div class="warn">NOT LOADED: ${miss.join(', ')}</div>` + h;
     $('#master').innerHTML = h;
     TILE.held = rows.length; TILE.heldMiss = miss.length > 0; tiles();
-    if (DATA && !typing() && was_ !== (HELD ? [...HELD].sort().join() : null)) render();
+    if (DATA && !typing() && (changed || was_ !== (HELD ? [...HELD].sort().join() : null))) render();
   }).catch(e => warn('master', `PAGE ERROR in the holdings list: ${esc(e.message)}`));
 }
-if (!TRACKED) { loadMaster(); setInterval(loadMaster, EVERY_MASTER); }
+if (!TRACKED && !pricesOnly) { loadMaster(); setInterval(loadMaster, EVERY_MASTER); }
 </script>
 </body></html>
